@@ -24,6 +24,8 @@ import (
 	"fmt"
 
 	infisicalSdk "github.com/infisical/go-sdk"
+	authv1 "k8s.io/api/authentication/v1"
+	corev1 "k8s.io/api/core/v1"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
@@ -49,7 +51,10 @@ const (
 	revokeAccessToken                            = "RevokeAccessToken"
 )
 
-const errSecretDataFormat = "failed to get secret data identityId %w"
+const (
+	errSecretDataFormat                        = "failed to get secret data identityId %w"
+	serviceAccountTokenExpirationSeconds int64 = 600
+)
 
 // Provider implements the Infisical external secrets provider.
 type Provider struct {
@@ -224,14 +229,25 @@ func performJwtAuthLogin(
 	namespace string,
 ) (string, error) {
 	jwtAuthCredentials := infisicalSpec.Auth.JwtAuthCredentials
+	if err := validateJWTAuth(store, jwtAuthCredentials); err != nil {
+		return "", err
+	}
 	identityID, err := GetStoreSecretData(ctx, store, kube, namespace, jwtAuthCredentials.IdentityID)
 	if err != nil {
 		return "", fmt.Errorf(errSecretDataFormat, err)
 	}
 
-	jwt, err := GetStoreSecretData(ctx, store, kube, namespace, jwtAuthCredentials.JWT)
-	if err != nil {
-		return "", fmt.Errorf("failed to get secret data jwt %w", err)
+	var jwt string
+	if ref := jwtAuthCredentials.ServiceAccountRef; ref != nil {
+		jwt, err = createServiceAccountToken(ctx, store, kube, namespace, ref)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		jwt, err = GetStoreSecretData(ctx, store, kube, namespace, jwtAuthCredentials.JWT)
+		if err != nil {
+			return "", fmt.Errorf("failed to get secret data jwt %w", err)
+		}
 	}
 
 	_, err = sdkClient.Auth().WithOrganizationSlug(infisicalSpec.SecretsScope.OrganizationSlug).JwtAuthLogin(identityID, jwt)
@@ -242,6 +258,24 @@ func performJwtAuthLogin(
 	}
 
 	return identityID, nil
+}
+
+func createServiceAccountToken(ctx context.Context, store esv1.GenericStore, kube kclient.Client, namespace string, saRef *esmeta.ServiceAccountSelector) (string, error) {
+	if store.GetKind() == esv1.ClusterSecretStoreKind && saRef.Namespace != nil {
+		namespace = *saRef.Namespace
+	}
+
+	sa := &corev1.ServiceAccount{Name: saRef.Name, Namespace: namespace}
+	tokenRequest := &authv1.TokenRequest{
+		Spec: authv1.TokenRequestSpec{
+			Audiences:         saRef.Audiences,
+			ExpirationSeconds: new(serviceAccountTokenExpirationSeconds),
+		},
+	}
+	if err := kube.SubResource("token").Create(ctx, sa, tokenRequest); err != nil {
+		return "", fmt.Errorf("failed to create token for service account %q: %w", saRef.Name, err)
+	}
+	return tokenRequest.Status.Token, nil
 }
 
 // performLdapAuthLogin logs in via LDAP Auth and returns the machine identity
@@ -604,6 +638,10 @@ func (p *Provider) ValidateStore(store esv1.GenericStore) (admission.Warnings, e
 		return nil, err
 	}
 
+	if auth := infisicalStoreSpec.Auth.JwtAuthCredentials; auth != nil {
+		return nil, validateJWTAuth(store, auth)
+	}
+
 	return nil, nil
 }
 
@@ -645,6 +683,16 @@ func validateUniversalAuth(store esv1.GenericStore, spec *esv1.InfisicalProvider
 		return errors.New("universalAuthCredentials.clientId and universalAuthCredentials.clientSecret cannot be empty")
 	}
 	return nil
+}
+
+func validateJWTAuth(store esv1.GenericStore, auth *esv1.JwtAuthCredentials) error {
+	if auth.ServiceAccountRef != nil {
+		return esutils.ValidateServiceAccountSelector(store, *auth.ServiceAccountRef)
+	}
+	if auth.JWT.Name == "" || auth.JWT.Key == "" {
+		return errors.New("jwtAuthCredentials requires serviceAccountRef or a jwt secret name and key")
+	}
+	return esutils.ValidateReferentSecretSelector(store, auth.JWT)
 }
 
 // NewProvider creates a new Provider instance.
