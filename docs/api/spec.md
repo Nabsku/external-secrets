@@ -8233,6 +8233,23 @@ External Secrets meta/v1.SecretKeySelector
 </em>
 </td>
 <td>
+<em>(Optional)</em>
+<p>JWT references a stored token when serviceAccountRef is not set.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>serviceAccountRef</code></br>
+<em>
+<a href="https://pkg.go.dev/github.com/external-secrets/external-secrets/apis/meta/v1#ServiceAccountSelector">
+External Secrets meta/v1.ServiceAccountSelector
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>ServiceAccountRef requests a short-lived token for JWT Auth through the Kubernetes TokenRequest API.
+Takes precedence over jwt.</p>
 </td>
 </tr>
 </tbody>

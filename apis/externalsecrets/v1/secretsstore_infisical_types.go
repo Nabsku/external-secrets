@@ -51,11 +51,17 @@ type GcpIamAuthCredentials struct {
 }
 
 // JwtAuthCredentials represents the credentials for JWT authentication.
+// +kubebuilder:validation:XValidation:rule="has(self.jwt) || has(self.serviceAccountRef)",message="jwt or serviceAccountRef is required"
 type JwtAuthCredentials struct {
 	// +kubebuilder:validation:Required
 	IdentityID esmeta.SecretKeySelector `json:"identityId"`
-	// +kubebuilder:validation:Required
-	JWT esmeta.SecretKeySelector `json:"jwt"`
+	// JWT references a stored token when serviceAccountRef is not set.
+	// +optional
+	JWT esmeta.SecretKeySelector `json:"jwt,omitempty"`
+	// ServiceAccountRef requests a short-lived token for JWT Auth through the Kubernetes TokenRequest API.
+	// Takes precedence over jwt.
+	// +optional
+	ServiceAccountRef *esmeta.ServiceAccountSelector `json:"serviceAccountRef,omitempty"`
 }
 
 // LdapAuthCredentials represents the credentials for LDAP authentication.

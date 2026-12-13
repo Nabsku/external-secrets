@@ -20,15 +20,18 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
 	"path/filepath"
 	"time"
 
+	"github.com/go-jose/go-jose/v4"
 	infisicalSdk "github.com/infisical/go-sdk"
 	. "github.com/onsi/ginkgo/v2"
 	authv1 "k8s.io/api/authentication/v1"
@@ -72,8 +75,7 @@ const (
 )
 
 // Infisical deploys a self-hosted Infisical into the cluster and provisions a
-// project plus a Universal Auth and a Kubernetes auth machine identity for the
-// e2e suite to use.
+// project with separate Universal Auth, Kubernetes Auth and JWT Auth identities.
 type Infisical struct {
 	chart         *HelmChart
 	Namespace     string
@@ -95,6 +97,7 @@ type Infisical struct {
 	// KubernetesIdentityID is a second machine identity, which logs in with
 	// Kubernetes auth as InfisicalKubernetesAuthServiceAccount.
 	KubernetesIdentityID string
+	JWTIdentityID        string
 
 	// SDKClient is logged in via Universal Auth and used by the suite to seed
 	// and remove backend secrets.
@@ -321,7 +324,10 @@ func (l *Infisical) bootstrap() error {
 	}
 	l.ClientSecret = secret.ClientSecret
 
-	return l.bootstrapKubernetesAuth(token, boot.Organization.ID, trustedIPs)
+	if err := l.bootstrapKubernetesAuth(token, boot.Organization.ID, trustedIPs); err != nil {
+		return err
+	}
+	return l.bootstrapJWTAuth(token, boot.Organization.ID, trustedIPs)
 }
 
 // createProjectIdentity creates a machine identity, then grants it admin
@@ -348,6 +354,54 @@ func (l *Infisical) createProjectIdentity(token, orgID, name string) (string, er
 		return "", fmt.Errorf("add identity %s to project: %w", name, err)
 	}
 	return identityID, nil
+}
+
+// bootstrapJWTAuth gives Infisical only the public signing keys. The namespace
+// varies per test, but the ServiceAccount name and audience must match.
+func (l *Infisical) bootstrapJWTAuth(token, orgID string, trustedIPs []map[string]string) error {
+	client := l.chart.config.KubeClientSet.CoreV1().RESTClient()
+	readJSON := func(path string, target any) error {
+		data, err := client.Get().AbsPath(path).DoRaw(GinkgoT().Context())
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(data, target)
+	}
+	var discovery struct {
+		Issuer string `json:"issuer"`
+	}
+	if err := readJSON("/.well-known/openid-configuration", &discovery); err != nil {
+		return fmt.Errorf("read ServiceAccount issuer: %w", err)
+	}
+	var keys jose.JSONWebKeySet
+	if err := readJSON("/openid/v1/jwks", &keys); err != nil {
+		return fmt.Errorf("read ServiceAccount public keys: %w", err)
+	}
+	publicKeys := make([]string, 0, len(keys.Keys))
+	for _, key := range keys.Keys {
+		der, err := x509.MarshalPKIXPublicKey(key.Key)
+		if err != nil {
+			return fmt.Errorf("encode ServiceAccount public key: %w", err)
+		}
+		publicKeys = append(publicKeys, string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})))
+	}
+	identityID, err := l.createProjectIdentity(token, orgID, "eso-e2e-jwt")
+	if err != nil {
+		return err
+	}
+	if err := l.apiCall(http.MethodPost, "/api/v1/auth/jwt-auth/identities/"+identityID, token, map[string]any{
+		"configurationType":     "static",
+		"publicKeys":            publicKeys,
+		"boundIssuer":           discovery.Issuer,
+		"boundSubject":          "system:serviceaccount:*:" + InfisicalKubernetesAuthServiceAccount,
+		"boundAudiences":        InfisicalKubernetesAuthAudience,
+		"boundClaims":           map[string]string{},
+		"accessTokenTrustedIps": trustedIPs,
+	}, nil); err != nil {
+		return fmt.Errorf("attach JWT auth: %w", err)
+	}
+	l.JWTIdentityID = identityID
+	return nil
 }
 
 // bootstrapKubernetesAuth provisions the identity that serviceAccountRef
